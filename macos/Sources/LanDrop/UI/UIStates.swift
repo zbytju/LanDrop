@@ -26,4 +26,11 @@ final class DevicesTabState: ObservableObject {
 
 final class SettingsTabState: ObservableObject {
     @Published var portInput = ""
+    @Published var relayServerPortInput = ""
+    @Published var relayServerTokenInput = ""
+    @Published var relayClientHostInput = ""
+    @Published var relayClientPortInput = ""
+    @Published var relayClientTokenInput = ""
+    @Published var isTestingRelay = false
+    @Published var relayTestFeedback: String?
 }

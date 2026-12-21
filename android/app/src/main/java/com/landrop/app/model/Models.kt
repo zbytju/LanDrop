@@ -62,7 +62,8 @@ data class DiscoveredPeer(
     val isOnline: Boolean = true,
     val acceptingTransfers: Boolean = true,
     val clipboardEnabled: Boolean = true,
-    val lastSeen: Long = System.currentTimeMillis()
+    val lastSeen: Long = System.currentTimeMillis(),
+    val viaRelay: Boolean = false
 ) {
     val id: String get() = deviceId
 }
@@ -126,7 +127,11 @@ data class AppSettings(
     val autoCopyReceivedText: Boolean = true,
     val silentNotifications: Boolean = true,
     val notifyOnDeviceOnline: Boolean = false,
-    val bypassTunForLan: Boolean = true
+    val bypassTunForLan: Boolean = true,
+    val relayEnabled: Boolean = false,
+    val relayHost: String = "",
+    val relayPort: Int = 53319,
+    val relayToken: String = ""
 )
 
 enum class ApprovalChoice {
@@ -167,5 +172,6 @@ data class PongInfo(
     val fingerprint: String,
     val isTrusted: Boolean,
     val acceptingTransfers: Boolean,
-    val clipboardEnabled: Boolean
+    val clipboardEnabled: Boolean,
+    val viaRelay: Boolean = false
 )

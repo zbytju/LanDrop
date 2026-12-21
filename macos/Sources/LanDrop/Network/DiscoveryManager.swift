@@ -220,7 +220,7 @@ final class DiscoveryManager: ObservableObject {
                 for target in targets {
                     group.addTask { [client] in
                         do {
-                            let pong = try await client.ping(
+                            let (pong, usedRelay) = try await client.ping(
                                 host: target.host,
                                 port: target.port,
                                 expectedFingerprint: target.expectedFp,
@@ -241,7 +241,8 @@ final class DiscoveryManager: ObservableObject {
                                 isOnline: true,
                                 acceptingTransfers: pong.acceptingTransfers,
                                 clipboardEnabled: pong.clipboardEnabled,
-                                lastSeen: Date()
+                                lastSeen: Date(),
+                                viaRelay: usedRelay
                             )
                             return (target.endpointId, peer)
                         } catch {
@@ -270,7 +271,7 @@ final class DiscoveryManager: ObservableObject {
     }
 
     func probeSingleManualIP(host: String, port: Int) async throws -> PongMessage {
-        let pong = try await client.ping(host: host, port: port, expectedFingerprint: nil, timeoutSeconds: 2.5)
+        let (pong, usedRelay) = try await client.ping(host: host, port: port, expectedFingerprint: nil, timeoutSeconds: 2.5)
         let peer = DiscoveredPeer(
             id: pong.deviceId,
             deviceId: pong.deviceId,
@@ -283,7 +284,8 @@ final class DiscoveryManager: ObservableObject {
             isOnline: true,
             acceptingTransfers: pong.acceptingTransfers,
             clipboardEnabled: pong.clipboardEnabled,
-            lastSeen: Date()
+            lastSeen: Date(),
+            viaRelay: usedRelay
         )
         manualPeers[peer.deviceId] = peer
         rebuildMergedPeers()

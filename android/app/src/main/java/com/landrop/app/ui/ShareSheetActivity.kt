@@ -250,9 +250,14 @@ private fun ShareSheetOverlay(
                     ) {
                         items(trustedOnline, key = { "share_trusted_${it.deviceId}" }) { peer ->
                             val dev = trustedMap[peer.deviceId]
+                            val routeLabel = when {
+                                peer.viaRelay -> "中继转发"
+                                peer.source == DiscoverySource.MANUAL_IP -> "IP直连"
+                                else -> "局域网"
+                            }
                             SharePeerRow(
                                 name = dev?.displayName ?: peer.deviceName,
-                                subtitle = "${peer.host}:${peer.port} · ${if (peer.source == DiscoverySource.MANUAL_IP) "IP直连" else "局域网"} · 自动接收",
+                                subtitle = "${peer.host}:${peer.port} · $routeLabel · 自动接收",
                                 deviceType = peer.deviceType,
                                 isTrusted = true,
                                 onClick = { onSelectPeer(peer) }

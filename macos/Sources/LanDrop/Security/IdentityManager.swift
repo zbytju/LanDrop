@@ -109,7 +109,12 @@ final class IdentityManager {
     }
 
     private static func importPKCS12(p12Data: Data, password: String) -> (identity: SecIdentity, privateKey: SecKey)? {
-        let options: [String: Any] = [kSecImportExportPassphrase as String: password]
+        var options: [String: Any] = [kSecImportExportPassphrase as String: password]
+        if #available(macOS 15.0, *) {
+            // Keep identity & private key strictly in process memory so ad-hoc rebuilds never trigger
+            // blocking macOS Keychain ACL prompts inside Network.framework's serial BoringSSL queue.
+            options[kSecImportToMemoryOnly as String] = true
+        }
         var items: CFArray?
         let status = SecPKCS12Import(p12Data as CFData, options as CFDictionary, &items)
         guard status == errSecSuccess,

@@ -20,6 +20,27 @@ final class LanDropClient {
         let framed: FramedConnection
         let helloAck: HelloAckMessage
         let serverFingerprint: String
+        let viaRelay: Bool
+        private let cleanupRelay: (() -> Void)?
+
+        init(
+            framed: FramedConnection,
+            helloAck: HelloAckMessage,
+            serverFingerprint: String,
+            viaRelay: Bool = false,
+            cleanupRelay: (() -> Void)? = nil
+        ) {
+            self.framed = framed
+            self.helloAck = helloAck
+            self.serverFingerprint = serverFingerprint
+            self.viaRelay = viaRelay
+            self.cleanupRelay = cleanupRelay
+        }
+
+        func close() {
+            framed.close()
+            cleanupRelay?()
+        }
     }
 
     func connectAndHello(
@@ -27,6 +48,63 @@ final class LanDropClient {
         port: Int,
         expectedFingerprint: String?,
         timeoutSeconds: Double = 4.0
+    ) async throws -> ConnectedPeerSession {
+        let settings = await MainActor.run { PersistenceStore.shared.settings }
+        let relayHost = settings.relayClientHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let relayEligible = settings.relayClientEnabled &&
+            !relayHost.isEmpty &&
+            settings.relayClientPort >= 1024 &&
+            settings.relayClientPort <= 65535 &&
+            relayHost != host &&
+            NetworkInfo.isPrivateLanIPv4(host)
+
+        let directTimeout = relayEligible ? min(timeoutSeconds, 2.0) : timeoutSeconds
+        do {
+            return try await openTLSAndHello(
+                connectHost: host,
+                connectPort: port,
+                expectedFingerprint: expectedFingerprint,
+                bypassTun: settings.bypassTunForLan && NetworkInfo.isPrivateLanIPv4(host),
+                timeoutSeconds: directTimeout,
+                viaRelay: false,
+                cleanupRelay: nil
+            )
+        } catch let directErr {
+            guard relayEligible else { throw directErr }
+            let bridge = try await LanDropRelayClient.openTunnelBridge(
+                relayHost: relayHost,
+                relayPort: settings.relayClientPort,
+                relayToken: settings.relayClientToken,
+                targetHost: host,
+                targetPort: port,
+                bypassTun: settings.bypassTunForLan,
+                timeoutSeconds: max(3.0, timeoutSeconds)
+            )
+            do {
+                return try await openTLSAndHello(
+                    connectHost: "127.0.0.1",
+                    connectPort: Int(bridge.localPort),
+                    expectedFingerprint: expectedFingerprint,
+                    bypassTun: false,
+                    timeoutSeconds: max(4.0, timeoutSeconds),
+                    viaRelay: true,
+                    cleanupRelay: bridge.closeBridge
+                )
+            } catch {
+                bridge.closeBridge()
+                throw error
+            }
+        }
+    }
+
+    private func openTLSAndHello(
+        connectHost: String,
+        connectPort: Int,
+        expectedFingerprint: String?,
+        bypassTun: Bool,
+        timeoutSeconds: Double,
+        viaRelay: Bool,
+        cleanupRelay: (() -> Void)?
     ) async throws -> ConnectedPeerSession {
         let fpBox = ThreadSafeBox<String?>(nil)
         let tlsOptions = IdentityManager.shared.makeClientTLSOptions(
@@ -38,18 +116,17 @@ final class LanDropClient {
         tcpOptions.noDelay = true
         let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
 
-        let bypassTun = await MainActor.run { PersistenceStore.shared.settings.bypassTunForLan }
-        if bypassTun && NetworkInfo.isPrivateLanIPv4(host),
-           let phys = PhysicalInterfaceTracker.shared.preferredPhysicalInterface(for: host) {
-            // Bind directly to physical Ethernet/Wi-Fi NIC so LAN traffic bypasses Clash/VPN utun*
+        if bypassTun,
+           let phys = PhysicalInterfaceTracker.shared.preferredPhysicalInterface(for: connectHost) {
+            // Bind directly to physical Ethernet/Wi-Fi NIC so LAN traffic bypasses VPN/TUN split routes
             params.requiredInterface = phys
         }
 
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
-            throw LanDropError.connectionFailed("无效端口 \(port)")
+        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(connectPort)) else {
+            throw LanDropError.connectionFailed("无效端口 \(connectPort)")
         }
 
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(connectHost), port: nwPort)
         let connection = NWConnection(to: endpoint, using: params)
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
@@ -88,6 +165,7 @@ final class LanDropClient {
         let framed = FramedConnection(connection: connection)
         guard let serverFp = fpBox.get(), !serverFp.isEmpty else {
             framed.close()
+            cleanupRelay?()
             throw LanDropError.authenticationFailed("未能获取对方证书指纹")
         }
 
@@ -97,9 +175,11 @@ final class LanDropClient {
         let now = Int64(Date().timeIntervalSince1970)
         guard let sig = IdentityManager.shared.signHello(serverFingerprint: serverFp, timestamp: now) else {
             framed.close()
+            cleanupRelay?()
             throw LanDropError.authenticationFailed("本地签名失败")
         }
 
+        let localPrimaryIp = viaRelay ? NetworkInfo.localIPv4Interfaces().first?.ip : nil
         let hello = HelloMessage(
             protocolVersion: 1,
             deviceId: IdentityManager.shared.deviceId,
@@ -108,27 +188,37 @@ final class LanDropClient {
             listenPort: listenPort,
             certDerBase64: IdentityManager.shared.certDer.base64EncodedString(),
             timestamp: now,
-            signatureBase64: sig
+            signatureBase64: sig,
+            viaRelay: viaRelay ? true : nil,
+            claimedHost: localPrimaryIp
         )
         try await framed.sendJSON(hello)
         let ack = try await framed.readJSON(HelloAckMessage.self)
         guard ack.accepted else {
             framed.close()
+            cleanupRelay?()
             throw LanDropError.authenticationFailed(ack.error ?? "对方拒绝握手")
         }
-        return ConnectedPeerSession(framed: framed, helloAck: ack, serverFingerprint: serverFp)
+        return ConnectedPeerSession(
+            framed: framed,
+            helloAck: ack,
+            serverFingerprint: serverFp,
+            viaRelay: viaRelay,
+            cleanupRelay: cleanupRelay
+        )
     }
 
-    func ping(host: String, port: Int, expectedFingerprint: String? = nil, timeoutSeconds: Double = 2.0) async throws -> PongMessage {
+    func ping(host: String, port: Int, expectedFingerprint: String? = nil, timeoutSeconds: Double = 2.0) async throws -> (PongMessage, Bool) {
         let session = try await connectAndHello(
             host: host,
             port: port,
             expectedFingerprint: expectedFingerprint,
             timeoutSeconds: timeoutSeconds
         )
-        defer { session.framed.close() }
+        defer { session.close() }
         try await session.framed.sendJSON(PingMessage())
-        return try await session.framed.readJSON(PongMessage.self)
+        let pong = try await session.framed.readJSON(PongMessage.self)
+        return (pong, session.viaRelay)
     }
 
     func pairRequest(host: String, port: Int, expectedFingerprint: String? = nil) async throws -> (HelloAckMessage, PairResponseMessage) {
@@ -138,7 +228,7 @@ final class LanDropClient {
             expectedFingerprint: expectedFingerprint,
             timeoutSeconds: 6.0
         )
-        defer { session.framed.close() }
+        defer { session.close() }
         let (deviceName, listenPort) = await MainActor.run {
             (PersistenceStore.shared.settings.deviceName, PersistenceStore.shared.settings.listenPort)
         }
@@ -161,7 +251,7 @@ final class LanDropClient {
             expectedFingerprint: expectedFingerprint,
             timeoutSeconds: 5.0
         )
-        defer { session.framed.close() }
+        defer { session.close() }
         try await session.framed.sendJSON(TextPushMessage(
             transferId: transferId,
             text: text,
@@ -243,7 +333,7 @@ final class LanDropClient {
             expectedFingerprint: expectedFingerprint,
             timeoutSeconds: 6.0
         )
-        defer { session.framed.close() }
+        defer { session.close() }
         onConnected(session.helloAck)
 
         let totalBytes = items.reduce(Int64(0)) { $0 + $1.size }

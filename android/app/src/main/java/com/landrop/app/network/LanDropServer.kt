@@ -112,11 +112,20 @@ class LanDropServer(
             return
         }
 
+        val viaRelay = hello.optBoolean("viaRelay", false)
+        val claimedHost = hello.optString("claimedHost", "").trim()
+        val effectiveHost = if (viaRelay) {
+            claimedHost.takeIf { NetworkInfo.isPrivateLanIPv4(it) }
+        } else {
+            remoteHost
+        }
+
         val isTrusted = store.isTrusted(peerDeviceId, peerFingerprint)
         if (isTrusted) {
-            store.upsertTrustedDevice(peerDeviceId, peerName, peerType, peerFingerprint, remoteHost, peerPort)
+            store.upsertTrustedDevice(peerDeviceId, peerName, peerType, peerFingerprint, effectiveHost, peerPort)
         }
         framed.sendJson(helloAckJson(accepted = true, isTrusted = isTrusted, error = null))
+        val displayHost = effectiveHost ?: remoteHost
 
         while (true) {
             val (frameType, payload) = framed.readFrame()
@@ -145,7 +154,7 @@ class LanDropServer(
                         peerName = msg.optString("deviceName", peerName),
                         peerType = peerType,
                         peerFingerprint = peerFingerprint,
-                        remoteHost = remoteHost,
+                        remoteHost = displayHost,
                         peerPort = msg.optInt("listenPort", peerPort)
                     )
                 }
@@ -158,7 +167,7 @@ class LanDropServer(
                         peerName = peerName,
                         peerType = peerType,
                         peerFingerprint = peerFingerprint,
-                        remoteHost = remoteHost,
+                        remoteHost = displayHost,
                         peerPort = peerPort
                     )
                 }
@@ -171,7 +180,7 @@ class LanDropServer(
                         peerName = peerName,
                         peerType = peerType,
                         peerFingerprint = peerFingerprint,
-                        remoteHost = remoteHost,
+                        remoteHost = displayHost,
                         peerPort = peerPort
                     )
                 }

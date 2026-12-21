@@ -9,7 +9,10 @@ import com.landrop.app.security.IdentityManager
 import com.landrop.app.storage.PersistenceStore
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.security.MessageDigest
 import javax.net.ssl.SSLSocket
 
@@ -32,8 +35,109 @@ class LanDropClient(
     data class PeerSession(
         val framed: FramedSocket,
         val helloAck: JSONObject,
-        val serverFingerprint: String
+        val serverFingerprint: String,
+        val viaRelay: Boolean = false
     )
+
+    fun pingRelay(
+        relayHost: String,
+        relayPort: Int,
+        relayToken: String,
+        timeoutMs: Int = 3000
+    ) {
+        val host = relayHost.trim()
+        if (host.isEmpty() || relayPort !in 1024..65535) {
+            throw LanDropException("中继主机 IP 或端口无效")
+        }
+        val raw = openRawTcpSocket(host, relayPort, timeoutMs)
+        raw.use { sock ->
+            sock.soTimeout = timeoutMs
+            val tokenPart = relayToken.trim()
+            val cmd = if (tokenPart.isEmpty()) "LANDROP-RELAY-V1 PING\n" else "LANDROP-RELAY-V1 PING $tokenPart\n"
+            sock.getOutputStream().write(cmd.toByteArray(Charsets.UTF_8))
+            sock.getOutputStream().flush()
+            val resp = readRelayLine(sock.getInputStream())
+            if (!resp.startsWith("OK")) {
+                throw LanDropException(parseRelayError(resp))
+            }
+        }
+    }
+
+    private fun openRawTcpSocket(host: String, port: Int, connectTimeoutMs: Int): Socket {
+        val bypassTun = store.settings.value.bypassTunForLan
+        val lanNet = if (bypassTun && NetworkInfo.isPrivateLanIPv4(host)) {
+            NetworkInfo.findNonVpnLanNetwork(context)
+        } else null
+
+        if (lanNet != null) {
+            runCatching {
+                val raw = lanNet.socketFactory.createSocket()
+                raw.tcpNoDelay = true
+                raw.soTimeout = 15_000
+                raw.connect(InetSocketAddress(host, port), connectTimeoutMs)
+                return raw
+            }
+        }
+        return Socket().apply {
+            tcpNoDelay = true
+            soTimeout = 15_000
+            connect(InetSocketAddress(host, port), connectTimeoutMs)
+        }
+    }
+
+    private fun openRelayRawSocket(
+        relayHost: String,
+        relayPort: Int,
+        relayToken: String,
+        targetHost: String,
+        targetPort: Int,
+        connectTimeoutMs: Int
+    ): Socket {
+        val raw = openRawTcpSocket(relayHost, relayPort, connectTimeoutMs)
+        try {
+            raw.soTimeout = maxOf(connectTimeoutMs, 4000)
+            val tokenPart = relayToken.trim()
+            val cmd = if (tokenPart.isEmpty()) {
+                "LANDROP-RELAY-V1 CONNECT $targetHost $targetPort\n"
+            } else {
+                "LANDROP-RELAY-V1 CONNECT $targetHost $targetPort $tokenPart\n"
+            }
+            raw.getOutputStream().write(cmd.toByteArray(Charsets.UTF_8))
+            raw.getOutputStream().flush()
+            val resp = readRelayLine(raw.getInputStream())
+            if (!resp.startsWith("OK")) {
+                runCatching { raw.close() }
+                throw LanDropException(parseRelayError(resp))
+            }
+            raw.soTimeout = 15_000
+            return raw
+        } catch (e: Throwable) {
+            runCatching { raw.close() }
+            throw e
+        }
+    }
+
+    private fun readRelayLine(input: InputStream, maxLen: Int = 512): String {
+        val baos = ByteArrayOutputStream(64)
+        while (baos.size() < maxLen) {
+            val b = input.read()
+            if (b == -1) throw LanDropException("中继连接意外关闭")
+            if (b == '\n'.code) {
+                return baos.toString("UTF-8").trim()
+            }
+            if (b != '\r'.code) {
+                baos.write(b)
+            }
+        }
+        throw LanDropException("中继响应头过长")
+    }
+
+    private fun parseRelayError(line: String): String = when {
+        line.contains("UNAUTHORIZED") -> "中继口令错误"
+        line.contains("TARGET_NOT_PRIVATE_LAN") -> "中继仅允许转发局域网私有 IP"
+        line.contains("TARGET_TIMEOUT") || line.contains("TARGET_UNREACHABLE") -> "中继节点无法连通目标设备"
+        else -> line.replaceFirst("ERR ", "中继拒绝：")
+    }
 
     fun connectAndHello(
         host: String,
@@ -45,45 +149,49 @@ class LanDropClient(
         val sslCtx = identity.makeClientSSLContext(expectedFingerprint) { fp ->
             capturedFp = fp
         }
-        val bypassTun = store.settings.value.bypassTunForLan
-        val lanNet = if (bypassTun && NetworkInfo.isPrivateLanIPv4(host)) {
-            NetworkInfo.findNonVpnLanNetwork(context)
-        } else null
+        val settings = store.settings.value
+        val relayHost = settings.relayHost.trim()
+        val relayEligible = settings.relayEnabled &&
+            relayHost.isNotEmpty() &&
+            settings.relayPort in 1024..65535 &&
+            relayHost != host &&
+            NetworkInfo.isPrivateLanIPv4(host)
 
-        val socket: SSLSocket = if (lanNet != null) {
-            // Connect raw socket directly via non-VPN Wi-Fi/Ethernet network, falling back to default on strict OEM VPNs
-            runCatching {
-                val raw = lanNet.socketFactory.createSocket()
-                raw.tcpNoDelay = true
-                raw.soTimeout = 15_000
-                raw.connect(InetSocketAddress(host, port), connectTimeoutMs)
-                (sslCtx.socketFactory.createSocket(raw, host, port, true) as SSLSocket).apply {
-                    tcpNoDelay = true
-                    soTimeout = 15_000
-                }
-            }.getOrElse {
-                (sslCtx.socketFactory.createSocket() as SSLSocket).apply {
-                    tcpNoDelay = true
-                    soTimeout = 15_000
-                    connect(InetSocketAddress(host, port), connectTimeoutMs)
-                }
-            }
-        } else {
-            (sslCtx.socketFactory.createSocket() as SSLSocket).apply {
+        val directTimeout = if (relayEligible) minOf(connectTimeoutMs, 2000) else connectTimeoutMs
+        var viaRelay = false
+        val rawSocket: Socket = try {
+            openRawTcpSocket(host, port, directTimeout)
+        } catch (directErr: Throwable) {
+            if (!relayEligible) throw directErr
+            viaRelay = true
+            openRelayRawSocket(
+                relayHost = relayHost,
+                relayPort = settings.relayPort,
+                relayToken = settings.relayToken,
+                targetHost = host,
+                targetPort = port,
+                connectTimeoutMs = maxOf(connectTimeoutMs, 3500)
+            )
+        }
+
+        val socket: SSLSocket = try {
+            (sslCtx.socketFactory.createSocket(rawSocket, host, port, true) as SSLSocket).apply {
                 tcpNoDelay = true
                 soTimeout = 15_000
-                connect(InetSocketAddress(host, port), connectTimeoutMs)
+                startHandshake()
             }
+        } catch (e: Throwable) {
+            runCatching { rawSocket.close() }
+            throw e
         }
-        socket.startHandshake()
 
         val serverFp = capturedFp
             ?: throw LanDropException("未能获取对方证书指纹")
 
         val framed = FramedSocket(socket)
-        val settings = store.settings.value
         val nowSec = System.currentTimeMillis() / 1000L
         val sig = identity.signHello(serverFp, nowSec)
+        val localIp = if (viaRelay) NetworkInfo.localIPv4Addresses().firstOrNull()?.ip else null
 
         framed.sendJson(JSONObject().apply {
             put("type", "HELLO")
@@ -95,6 +203,10 @@ class LanDropClient(
             put("certDerBase64", Base64.encodeToString(identity.certDer, Base64.NO_WRAP))
             put("timestamp", nowSec)
             put("signatureBase64", sig)
+            if (viaRelay) {
+                put("viaRelay", true)
+                if (!localIp.isNullOrBlank()) put("claimedHost", localIp)
+            }
         })
 
         val ack = framed.readJson()
@@ -104,7 +216,7 @@ class LanDropClient(
         }
         // Extended read timeout for file transfers & user approval prompt
         socket.soTimeout = 65_000
-        return PeerSession(framed, ack, serverFp)
+        return PeerSession(framed, ack, serverFp, viaRelay = viaRelay)
     }
 
     fun ping(host: String, port: Int, expectedFingerprint: String? = null, timeoutMs: Int = 1800): PongInfo {
@@ -119,7 +231,8 @@ class LanDropClient(
                 fingerprint = pong.getString("fingerprint"),
                 isTrusted = pong.optBoolean("isTrusted", false),
                 acceptingTransfers = pong.optBoolean("acceptingTransfers", true),
-                clipboardEnabled = pong.optBoolean("clipboardEnabled", true)
+                clipboardEnabled = pong.optBoolean("clipboardEnabled", true),
+                viaRelay = session.viaRelay
             )
         }
     }

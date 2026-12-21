@@ -198,7 +198,11 @@ class PersistenceStore(context: Context) {
                 autoCopyReceivedText = j.optBoolean("autoCopyReceivedText", true),
                 silentNotifications = j.optBoolean("silentNotifications", true),
                 notifyOnDeviceOnline = j.optBoolean("notifyOnDeviceOnline", false),
-                bypassTunForLan = j.optBoolean("bypassTunForLan", true)
+                bypassTunForLan = j.optBoolean("bypassTunForLan", true),
+                relayEnabled = j.optBoolean("relayEnabled", false),
+                relayHost = j.optString("relayHost", ""),
+                relayPort = j.optInt("relayPort", 53319),
+                relayToken = j.optString("relayToken", "")
             )
         }.getOrDefault(AppSettings())
     }
@@ -213,6 +217,10 @@ class PersistenceStore(context: Context) {
             put("silentNotifications", s.silentNotifications)
             put("notifyOnDeviceOnline", s.notifyOnDeviceOnline)
             put("bypassTunForLan", s.bypassTunForLan)
+            put("relayEnabled", s.relayEnabled)
+            put("relayHost", s.relayHost)
+            put("relayPort", s.relayPort)
+            put("relayToken", s.relayToken)
         }
         writeAtomic(settingsFile, j.toString(2))
     }

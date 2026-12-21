@@ -183,6 +183,15 @@ final class LanDropServer {
             }
 
             let peerType = DeviceType(rawValue: hello.deviceType) ?? .unknown
+            let effectiveHost: String = {
+                if hello.viaRelay == true {
+                    if let claimed = hello.claimedHost, NetworkInfo.isPrivateLanIPv4(claimed) {
+                        return claimed
+                    }
+                    return ""
+                }
+                return remoteHost
+            }()
             let (settings, isTrusted) = await MainActor.run { () -> (AppSettings, Bool) in
                 let store = PersistenceStore.shared
                 let trusted = store.isTrusted(deviceId: hello.deviceId, fingerprint: peerFingerprint)
@@ -192,7 +201,7 @@ final class LanDropServer {
                         name: hello.deviceName,
                         type: peerType,
                         fingerprint: peerFingerprint,
-                        host: remoteHost,
+                        host: effectiveHost.isEmpty ? nil : effectiveHost,
                         port: hello.listenPort
                     )
                 }
@@ -241,7 +250,7 @@ final class LanDropServer {
                         peerName: req.deviceName,
                         peerType: peerType,
                         peerFingerprint: peerFingerprint,
-                        remoteHost: remoteHost,
+                        remoteHost: effectiveHost.isEmpty ? remoteHost : effectiveHost,
                         peerPort: req.listenPort
                     )
 
@@ -254,7 +263,7 @@ final class LanDropServer {
                         peerName: hello.deviceName,
                         peerType: peerType,
                         peerFingerprint: peerFingerprint,
-                        remoteHost: remoteHost,
+                        remoteHost: effectiveHost.isEmpty ? remoteHost : effectiveHost,
                         peerPort: hello.listenPort
                     )
 
@@ -267,7 +276,7 @@ final class LanDropServer {
                         peerName: hello.deviceName,
                         peerType: peerType,
                         peerFingerprint: peerFingerprint,
-                        remoteHost: remoteHost,
+                        remoteHost: effectiveHost.isEmpty ? remoteHost : effectiveHost,
                         peerPort: hello.listenPort
                     )
 

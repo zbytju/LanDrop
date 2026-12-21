@@ -258,61 +258,108 @@ class LanDropController private constructor(private val appContext: Context) {
         }
     }
 
+    fun testRelayConnection(
+        host: String,
+        port: Int,
+        token: String,
+        onResult: (Result<Unit>) -> Unit
+    ) {
+        scope.launch {
+            val res = runCatching {
+                client.pingRelay(host, port, token, timeoutMs = 3000)
+            }
+            withContext(Dispatchers.Main) { onResult(res) }
+        }
+    }
+
     fun handleScannedQr(rawText: String, onComplete: (String) -> Unit) {
         scope.launch {
             val msg = runCatching {
                 val j = JSONObject(rawText)
-                val deviceId = j.getString("id")
-                val name = j.optString("name", "Mac")
-                val type = DeviceType.fromWire(j.optString("type"))
-                val port = j.optInt("port", 53317)
-                val fp = j.getString("fp")
-                val ipsArr = j.optJSONArray("ips") ?: JSONArray()
-                val ips = (0 until ipsArr.length()).map { ipsArr.getString(it) }
-                if (ips.isEmpty()) error("二维码中未包含可用 IP 地址")
+                if (j.optString("kind") == "relay") {
+                    val relayName = j.optString("name", "局域网中继")
+                    val relayPort = j.optInt("port", 53319)
+                    val relayToken = j.optString("token", "")
+                    val ipsArr = j.optJSONArray("ips") ?: JSONArray()
+                    val ips = (0 until ipsArr.length()).map { ipsArr.getString(it) }
+                    if (ips.isEmpty()) error("中继二维码未包含可用 IP 地址")
 
-                showToast("正在连接 $name (${ips.first()}:$port)…")
+                    showToast("正在验证中继节点 $relayName (${ips.first()}:$relayPort)…")
+                    val probes = ips.map { ip ->
+                        async { ip to runCatching { client.pingRelay(ip, relayPort, relayToken, timeoutMs = 3000) } }
+                    }.awaitAll()
+                    val okIp = probes.firstOrNull { it.second.isSuccess }?.first
+                    val chosen = okIp ?: ips.first()
 
-                // Probe all IPs in parallel with generous 3.5s timeout and keep diagnostics
-                val probeResults = ips.map { ip ->
-                    async {
-                        ip to runCatching {
-                            client.ping(ip, port, expectedFingerprint = fp, timeoutMs = 3500)
-                        }
-                    }
-                }.awaitAll()
-
-                val successPair = probeResults.firstOrNull { it.second.isSuccess }
-                val connectedHost = successPair?.first
-                val pong = successPair?.second?.getOrNull()
-                val chosenHost = connectedHost ?: ips.first()
-
-                store.addManualEndpoint(chosenHost, port, label = name, deviceId = deviceId, deviceName = name)
-                store.upsertTrustedDevice(deviceId, name, type, fp, chosenHost, port)
-
-                if (connectedHost != null && pong != null) {
-                    discovery.probeManualEndpointsNow()
-                    if (pong.isTrusted) {
-                        "已连接白名单设备：$name ($connectedHost:$port)"
-                    } else {
-                        showToast("已连通 $name，请在对方屏幕上点击“接受并加入白名单”…")
-                        val pairRes = runCatching { client.pairRequest(connectedHost, port, fp) }
-                        pairRes.fold(
-                            onSuccess = { (_, resp) ->
-                                if (resp.optBoolean("accepted", false)) {
-                                    "配对成功！已与 $name 互认白名单"
-                                } else {
-                                    resp.optString("reason", "对方拒绝了配对请求")
-                                }
-                            },
-                            onFailure = { err ->
-                                "已添加 $name ($connectedHost:$port)，等待配对超时：${err.message}"
-                            }
+                    store.updateSettings {
+                        it.copy(
+                            relayEnabled = true,
+                            relayHost = chosen,
+                            relayPort = relayPort,
+                            relayToken = relayToken
                         )
                     }
+                    discovery.probeManualEndpointsNow()
+                    if (okIp != null) {
+                        "已启用局域网中继：$relayName ($okIp:$relayPort)"
+                    } else {
+                        val err = probes.firstOrNull()?.second?.exceptionOrNull()?.message ?: "连接超时"
+                        "已保存中继配置 ($chosen:$relayPort)，但测试未通：$err"
+                    }
                 } else {
-                    val firstErr = probeResults.firstOrNull()?.second?.exceptionOrNull()?.message ?: "连接超时"
-                    "已保存 $name ($chosenHost:$port)，但当前无法连通：$firstErr"
+                    val deviceId = j.getString("id")
+                    val name = j.optString("name", "Mac")
+                    val type = DeviceType.fromWire(j.optString("type"))
+                    val port = j.optInt("port", 53317)
+                    val fp = j.getString("fp")
+                    val ipsArr = j.optJSONArray("ips") ?: JSONArray()
+                    val ips = (0 until ipsArr.length()).map { ipsArr.getString(it) }
+                    if (ips.isEmpty()) error("二维码中未包含可用 IP 地址")
+
+                    showToast("正在连接 $name (${ips.first()}:$port)…")
+
+                    // Probe all IPs in parallel with generous 3.5s timeout and keep diagnostics
+                    val probeResults = ips.map { ip ->
+                        async {
+                            ip to runCatching {
+                                client.ping(ip, port, expectedFingerprint = fp, timeoutMs = 3500)
+                            }
+                        }
+                    }.awaitAll()
+
+                    val successPair = probeResults.firstOrNull { it.second.isSuccess }
+                    val connectedHost = successPair?.first
+                    val pong = successPair?.second?.getOrNull()
+                    val chosenHost = connectedHost ?: ips.first()
+
+                    store.addManualEndpoint(chosenHost, port, label = name, deviceId = deviceId, deviceName = name)
+                    store.upsertTrustedDevice(deviceId, name, type, fp, chosenHost, port)
+
+                    if (connectedHost != null && pong != null) {
+                        discovery.probeManualEndpointsNow()
+                        val routeNote = if (pong.viaRelay) "（经中继连通）" else ""
+                        if (pong.isTrusted) {
+                            "已连接白名单设备：$name ($connectedHost:$port)$routeNote"
+                        } else {
+                            showToast("已连通 $name$routeNote，请在对方屏幕上点击“接受并加入白名单”…")
+                            val pairRes = runCatching { client.pairRequest(connectedHost, port, fp) }
+                            pairRes.fold(
+                                onSuccess = { (_, resp) ->
+                                    if (resp.optBoolean("accepted", false)) {
+                                        "配对成功！已与 $name 互认白名单$routeNote"
+                                    } else {
+                                        resp.optString("reason", "对方拒绝了配对请求")
+                                    }
+                                },
+                                onFailure = { err ->
+                                    "已添加 $name ($connectedHost:$port)，等待配对超时：${err.message}"
+                                }
+                            )
+                        }
+                    } else {
+                        val firstErr = probeResults.firstOrNull()?.second?.exceptionOrNull()?.message ?: "连接超时"
+                        "已保存 $name ($chosenHost:$port)，但当前无法连通：$firstErr"
+                    }
                 }
             }.getOrElse { "无法识别二维码：${it.message}" }
 

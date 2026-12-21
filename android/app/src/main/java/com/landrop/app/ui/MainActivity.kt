@@ -291,9 +291,9 @@ private fun DevicesScreen(controller: LanDropController) {
                     )
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("扫码快速连接跨网段主机", style = MaterialTheme.typography.titleSmall)
+                        Text("扫码快速连接跨网段主机 / 中继", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            "扫描 Mac 端二维码，自动录入 IP 并完成白名单绑定",
+                            "扫设备二维码自动配对，或扫 Mac 中继二维码绕过无线隔离",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -386,10 +386,15 @@ private fun DevicesScreen(controller: LanDropController) {
                                         )
                                     }
                                 }
+                                val linkTag = when {
+                                    peer.viaRelay -> "中继转发"
+                                    peer.source == DiscoverySource.MANUAL_IP -> "IP直连"
+                                    else -> "局域网"
+                                }
                                 Text(
-                                    text = "${peer.host}:${peer.port} · ${if (peer.source == DiscoverySource.MANUAL_IP) "IP直连" else "局域网"}",
+                                    text = "${peer.host}:${peer.port} · $linkTag",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (peer.viaRelay) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
@@ -905,6 +910,11 @@ private fun SettingsScreen(controller: LanDropController) {
     val settings by controller.store.settings.collectAsState()
     var nameInput by remember(settings.deviceName) { mutableStateOf(settings.deviceName) }
     var portInput by remember(settings.listenPort) { mutableStateOf(settings.listenPort.toString()) }
+    var relayHostInput by remember(settings.relayHost) { mutableStateOf(settings.relayHost) }
+    var relayPortInput by remember(settings.relayPort) { mutableStateOf(settings.relayPort.toString()) }
+    var relayTokenInput by remember(settings.relayToken) { mutableStateOf(settings.relayToken) }
+    var isTestingRelay by remember { mutableStateOf(false) }
+    var relayTestStatus by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -948,6 +958,96 @@ private fun SettingsScreen(controller: LanDropController) {
                                 controller.showToast("请输入有效的名称与端口 (1024-65535)")
                             }
                         }) { Text("保存") }
+                    }
+                }
+            }
+        }
+
+        item {
+            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("局域网加密中继（绕过无线 AP 隔离）", style = MaterialTheme.typography.titleSmall)
+                    SettingToggleRow(
+                        title = "直连失败时自动通过中继转发",
+                        subtitle = "当两台 Wi-Fi 设备被隔离无法直连时，自动经有线 Mac 中继透明转发端到端 TLS 密文流",
+                        checked = settings.relayEnabled,
+                        onCheckedChange = { v ->
+                            controller.store.updateSettings { it.copy(relayEnabled = v) }
+                            controller.discovery.probeManualEndpointsNow()
+                        }
+                    )
+                    if (settings.relayEnabled) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = relayHostInput,
+                                onValueChange = { relayHostInput = it },
+                                label = { Text("中继主机 IP") },
+                                placeholder = { Text("例如 172.23.x.x") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = relayPortInput,
+                                onValueChange = { relayPortInput = it },
+                                label = { Text("端口") },
+                                singleLine = true,
+                                modifier = Modifier.width(92.dp)
+                            )
+                        }
+                        OutlinedTextField(
+                            value = relayTokenInput,
+                            onValueChange = { relayTokenInput = it },
+                            label = { Text("中继口令（也可直接扫 Mac 中继二维码自动填入）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    val h = relayHostInput.trim()
+                                    val p = relayPortInput.toIntOrNull()
+                                    if (h.isNotEmpty() && p != null && p in 1024..65535) {
+                                        controller.store.updateSettings {
+                                            it.copy(
+                                                relayHost = h,
+                                                relayPort = p,
+                                                relayToken = relayTokenInput.trim()
+                                            )
+                                        }
+                                        controller.discovery.probeManualEndpointsNow()
+                                        controller.showToast("已保存中继配置，正在重新探测设备")
+                                    } else {
+                                        controller.showToast("请填写有效的中继主机 IP 和端口")
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("保存中继配置") }
+
+                            OutlinedButton(
+                                enabled = !isTestingRelay && relayHostInput.isNotBlank(),
+                                onClick = {
+                                    val h = relayHostInput.trim()
+                                    val p = relayPortInput.toIntOrNull() ?: 53319
+                                    isTestingRelay = true
+                                    relayTestStatus = "正在测试 $h:$p…"
+                                    controller.testRelayConnection(h, p, relayTokenInput.trim()) { res ->
+                                        isTestingRelay = false
+                                        res.onSuccess {
+                                            relayTestStatus = "中继连通正常（$h:$p）"
+                                        }.onFailure { err ->
+                                            relayTestStatus = "测试失败：${err.message}"
+                                        }
+                                    }
+                                }
+                            ) { Text(if (isTestingRelay) "测试中" else "测试连通") }
+                        }
+                        relayTestStatus?.let {
+                            Text(
+                                text = it,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (it.startsWith("中继连通")) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                            )
+                        }
                     }
                 }
             }
@@ -1012,7 +1112,7 @@ private fun SettingsScreen(controller: LanDropController) {
                     val versionLabel = remember {
                         runCatching {
                             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-                        }.getOrNull() ?: "1.0.5"
+                        }.getOrNull() ?: "1.0.6"
                     }
                     Text(
                         text = "默认保存位置：系统 Downloads 根目录（同名文件自动加序号，绝不覆盖）\n当前版本：v$versionLabel",

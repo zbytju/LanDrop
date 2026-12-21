@@ -441,11 +441,12 @@ private struct OnlinePeerCard: View {
                             .foregroundStyle(.green)
                             .clipShape(Capsule())
                     }
-                    Text(peer.source == .manualIP ? "IP直连" : "局域网")
+                    Text(peer.viaRelay ? "中继转发" : (peer.source == .manualIP ? "IP直连" : "局域网"))
                         .font(.caption2)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.12))
+                        .background(peer.viaRelay ? Color.purple.opacity(0.16) : Color.secondary.opacity(0.12))
+                        .foregroundStyle(peer.viaRelay ? .purple : .primary)
                         .clipShape(Capsule())
                 }
                 Text("\(peer.host):\(peer.port)  ·  支持拖放文件/文件夹到此卡片直接发送")
@@ -826,6 +827,129 @@ private struct SettingsTabView: View {
                 Toggle("局域网连接自动绕过 VPN / TUN 虚拟网卡（直走物理网卡）", isOn: $store.settings.bypassTunForLan)
             }
 
+            Section("局域网加密中继（绕过无线 AP 客户端隔离）") {
+                Toggle("将本机作为局域网中继节点（适合连有线网的常驻 Mac）", isOn: Binding(
+                    get: { store.settings.relayServerEnabled },
+                    set: { enabled in
+                        store.settings.relayServerEnabled = enabled
+                        if enabled && store.settings.relayServerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            store.settings.relayServerToken = LanDropRelayServer.generateRandomToken()
+                            ui.relayServerTokenInput = store.settings.relayServerToken
+                        }
+                        controller.syncRelayServerState()
+                    }
+                ))
+
+                if store.settings.relayServerEnabled {
+                    HStack(spacing: 8) {
+                        TextField("中继端口", text: $ui.relayServerPortInput)
+                            .frame(width: 90)
+                        TextField("中继口令", text: $ui.relayServerTokenInput)
+                            .frame(width: 130)
+                        Button("应用") {
+                            if let p = Int(ui.relayServerPortInput), p >= 1024, p <= 65535 {
+                                store.settings.relayServerPort = p
+                                store.settings.relayServerToken = ui.relayServerTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                controller.syncRelayServerState()
+                                controller.showToast("已更新中继配置（端口 \(p)）")
+                            } else {
+                                controller.showToast("请输入 1024–65535 之间的端口")
+                            }
+                        }
+                        Button("换口令") {
+                            controller.regenerateRelayServerToken()
+                            ui.relayServerTokenInput = store.settings.relayServerToken
+                        }
+                        Spacer()
+                    }
+
+                    HStack(spacing: 14) {
+                        QRCodeImageView(content: controller.relayConfigQrString(), size: 120)
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(controller.isRelayServerRunning ? .green : .orange)
+                                    .frame(width: 8, height: 8)
+                                Text(controller.isRelayServerRunning
+                                     ? "中继在线 · 端口 \(store.settings.relayServerPort)"
+                                     : (controller.relayServerError ?? "中继未运行"))
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            if let primaryIp = controller.localInterfaces.first?.ip {
+                                Text("地址：\(primaryIp):\(store.settings.relayServerPort)   口令：\(store.settings.relayServerToken)")
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("活跃转发 \(controller.relayActiveSessions) 路 · 累计转发 \(Formatters.bytes(controller.relayTotalBytes))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text("用 Android 端 LanDrop「扫码」直接扫此二维码即可自动启用中继；端到端 TLS 1.3 加密，中继节点无法解密任何文件。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Divider()
+
+                Toggle("直连失败时自动通过中继节点转发（客户端回退）", isOn: Binding(
+                    get: { store.settings.relayClientEnabled },
+                    set: { enabled in
+                        store.settings.relayClientEnabled = enabled
+                        controller.discovery.probeManualEndpointsNow()
+                    }
+                ))
+
+                if store.settings.relayClientEnabled {
+                    HStack(spacing: 8) {
+                        TextField("中继主机 IP（如 172.23.x.x）", text: $ui.relayClientHostInput)
+                        TextField("端口", text: $ui.relayClientPortInput)
+                            .frame(width: 78)
+                        TextField("口令", text: $ui.relayClientTokenInput)
+                            .frame(width: 110)
+                        Button("保存") {
+                            let h = ui.relayClientHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let p = Int(ui.relayClientPortInput) ?? 53319
+                            guard !h.isEmpty, p >= 1024, p <= 65535 else {
+                                controller.showToast("请填写有效的中继主机 IP 和端口")
+                                return
+                            }
+                            store.settings.relayClientHost = h
+                            store.settings.relayClientPort = p
+                            store.settings.relayClientToken = ui.relayClientTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            controller.discovery.probeManualEndpointsNow()
+                            controller.showToast("已保存中继客户端配置，正在重新探测设备")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button(ui.isTestingRelay ? "测试中…" : "测试连通") {
+                            let h = ui.relayClientHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let p = Int(ui.relayClientPortInput) ?? 53319
+                            let t = ui.relayClientTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            ui.isTestingRelay = true
+                            ui.relayTestFeedback = nil
+                            Task {
+                                let res = await controller.testRelayClientConnection(host: h, port: p, token: t)
+                                ui.isTestingRelay = false
+                                switch res {
+                                case .success:
+                                    ui.relayTestFeedback = "中继连通正常（\(h):\(p)）"
+                                case .failure(let err):
+                                    ui.relayTestFeedback = "连接失败：\(err.localizedDescription)"
+                                }
+                            }
+                        }
+                        .disabled(ui.isTestingRelay)
+                    }
+
+                    if let fb = ui.relayTestFeedback {
+                        Text(fb)
+                            .font(.caption)
+                            .foregroundStyle(fb.hasPrefix("中继连通") ? .green : .red)
+                    }
+                }
+            }
+
             Section("后台存活与笔记本合盖控制") {
                 Toggle("开机自动启动（后台静默驻留状态栏）", isOn: Binding(
                     get: { store.settings.launchAtLogin },
@@ -881,6 +1005,11 @@ private struct SettingsTabView: View {
         .formStyle(.grouped)
         .onAppear {
             ui.portInput = String(store.settings.listenPort)
+            ui.relayServerPortInput = String(store.settings.relayServerPort)
+            ui.relayServerTokenInput = store.settings.relayServerToken
+            ui.relayClientHostInput = store.settings.relayClientHost
+            ui.relayClientPortInput = String(store.settings.relayClientPort)
+            ui.relayClientTokenInput = store.settings.relayClientToken
         }
     }
 

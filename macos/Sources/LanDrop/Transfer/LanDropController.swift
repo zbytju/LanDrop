@@ -25,6 +25,10 @@ final class LanDropController: ObservableObject {
     @Published var pendingQuickSendURLs: [URL] = []
     @Published var localInterfaces: [LocalNetworkInterface] = []
     @Published var toastMessage: String?
+    @Published private(set) var isRelayServerRunning = false
+    @Published private(set) var relayServerError: String?
+    @Published private(set) var relayActiveSessions = 0
+    @Published private(set) var relayTotalBytes: Int64 = 0
 
     var onApprovalArrived: (() -> Void)?
 
@@ -33,6 +37,7 @@ final class LanDropController: ObservableObject {
     let lidMonitor = LidSleepMonitor()
 
     private let server = LanDropServer()
+    private let relayServer = LanDropRelayServer()
     private let client = LanDropClient()
     private var activeSendFlags: [String: (pause: ThreadSafeBox<Bool>, cancel: ThreadSafeBox<Bool>)] = [:]
     private var resumableJobs: [String: ResumableOutgoingJob] = [:]
@@ -84,6 +89,7 @@ final class LanDropController: ObservableObject {
             pauseBannerMessage = "你已手动暂停服务"
             pauseAllActiveTransfers(reason: "USER_PAUSED")
             server.stop(pauseReason: "USER_PAUSED")
+            relayServer.stop()
             discovery.stop()
         } else if !isPausedBySystem {
             pauseBannerMessage = nil
@@ -95,7 +101,63 @@ final class LanDropController: ObservableObject {
     private func startNetworkServices() {
         serverError = nil
         server.start(port: store.settings.listenPort, deviceName: store.settings.deviceName)
+        syncRelayServerState()
         discovery.start()
+    }
+
+    func syncRelayServerState() {
+        if isEffectivelyPaused || !store.settings.relayServerEnabled {
+            relayServer.stop()
+            relayServerError = nil
+            return
+        }
+        if store.settings.relayServerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            store.settings.relayServerToken = LanDropRelayServer.generateRandomToken()
+        }
+        relayServerError = nil
+        relayServer.start(port: store.settings.relayServerPort, token: store.settings.relayServerToken)
+    }
+
+    func regenerateRelayServerToken() {
+        store.settings.relayServerToken = LanDropRelayServer.generateRandomToken()
+        syncRelayServerState()
+        showToast("已重新生成中继口令")
+    }
+
+    func relayConfigQrString() -> String {
+        let ips = localInterfaces.isEmpty ? NetworkInfo.localIPv4Interfaces().map(\.ip) : localInterfaces.map(\.ip)
+        let payload = QrRelayPayload(
+            v: 1,
+            kind: "relay",
+            name: store.settings.deviceName,
+            ips: ips,
+            port: store.settings.relayServerPort,
+            token: store.settings.relayServerToken
+        )
+        if let data = try? JSONEncoder().encode(payload),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return ""
+    }
+
+    func testRelayClientConnection(host: String, port: Int, token: String) async -> Result<Void, Error> {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, port >= 1024, port <= 65535 else {
+            return .failure(LanDropError.connectionFailed("请输入有效的中继 IP 与端口"))
+        }
+        let bypass = store.settings.bypassTunForLan
+        do {
+            try await LanDropRelayClient.pingRelay(
+                relayHost: trimmed,
+                relayPort: port,
+                relayToken: token,
+                bypassTun: bypass
+            )
+            return .success(())
+        } catch {
+            return .failure(error)
+        }
     }
 
     private func wireCallbacks() {
@@ -106,6 +168,7 @@ final class LanDropController: ObservableObject {
                 self.pauseBannerMessage = reason ?? "合盖/休眠自动暂停中"
                 self.pauseAllActiveTransfers(reason: "LID_CLOSED")
                 self.server.stop(pauseReason: "LID_CLOSED")
+                self.relayServer.stop()
                 self.discovery.stop()
             } else if !self.isManuallyPaused {
                 self.pauseBannerMessage = nil
@@ -127,6 +190,20 @@ final class LanDropController: ObservableObject {
             Task { @MainActor in
                 self?.isServerRunning = running
                 self?.serverError = err
+            }
+        }
+
+        relayServer.onStateChanged = { [weak self] running, err in
+            Task { @MainActor in
+                self?.isRelayServerRunning = running
+                self?.relayServerError = err
+            }
+        }
+
+        relayServer.onStatsChanged = { [weak self] active, totalBytes in
+            Task { @MainActor in
+                self?.relayActiveSessions = active
+                self?.relayTotalBytes = totalBytes
             }
         }
 

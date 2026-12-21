@@ -81,6 +81,7 @@ struct DiscoveredPeer: Identifiable, Equatable {
     var acceptingTransfers: Bool
     var clipboardEnabled: Bool
     var lastSeen: Date
+    var viaRelay: Bool = false
 }
 
 enum TransferDirection: String, Codable {
@@ -165,6 +166,13 @@ struct AppSettings: Codable, Equatable {
     var notifyOnDeviceOnline: Bool = false
     var autoResumeOnWake: Bool = true
     var bypassTunForLan: Bool = true
+    var relayServerEnabled: Bool = false
+    var relayServerPort: Int = 53319
+    var relayServerToken: String = ""
+    var relayClientEnabled: Bool = false
+    var relayClientHost: String = ""
+    var relayClientPort: Int = 53319
+    var relayClientToken: String = ""
 
     init() {}
 
@@ -184,6 +192,13 @@ struct AppSettings: Codable, Equatable {
         notifyOnDeviceOnline = try c.decodeIfPresent(Bool.self, forKey: .notifyOnDeviceOnline) ?? def.notifyOnDeviceOnline
         autoResumeOnWake = try c.decodeIfPresent(Bool.self, forKey: .autoResumeOnWake) ?? def.autoResumeOnWake
         bypassTunForLan = try c.decodeIfPresent(Bool.self, forKey: .bypassTunForLan) ?? def.bypassTunForLan
+        relayServerEnabled = try c.decodeIfPresent(Bool.self, forKey: .relayServerEnabled) ?? def.relayServerEnabled
+        relayServerPort = try c.decodeIfPresent(Int.self, forKey: .relayServerPort) ?? def.relayServerPort
+        relayServerToken = try c.decodeIfPresent(String.self, forKey: .relayServerToken) ?? def.relayServerToken
+        relayClientEnabled = try c.decodeIfPresent(Bool.self, forKey: .relayClientEnabled) ?? def.relayClientEnabled
+        relayClientHost = try c.decodeIfPresent(String.self, forKey: .relayClientHost) ?? def.relayClientHost
+        relayClientPort = try c.decodeIfPresent(Int.self, forKey: .relayClientPort) ?? def.relayClientPort
+        relayClientToken = try c.decodeIfPresent(String.self, forKey: .relayClientToken) ?? def.relayClientToken
     }
 }
 
@@ -226,6 +241,8 @@ struct HelloMessage: Codable {
     let certDerBase64: String
     let timestamp: Int64
     let signatureBase64: String
+    var viaRelay: Bool? = nil
+    var claimedHost: String? = nil
 }
 
 struct HelloAckMessage: Codable {
@@ -356,4 +373,13 @@ struct QrPairingPayload: Codable {
     let ips: [String]
     let port: Int
     let fp: String
+}
+
+struct QrRelayPayload: Codable {
+    let v: Int
+    let kind: String
+    let name: String
+    let ips: [String]
+    let port: Int
+    let token: String
 }

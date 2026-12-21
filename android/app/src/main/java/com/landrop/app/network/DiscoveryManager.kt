@@ -274,7 +274,8 @@ class DiscoveryManager(
                             source = DiscoverySource.MANUAL_IP,
                             isOnline = true,
                             acceptingTransfers = pong.acceptingTransfers,
-                            clipboardEnabled = pong.clipboardEnabled
+                            clipboardEnabled = pong.clipboardEnabled,
+                            viaRelay = pong.viaRelay
                         )
                     }.getOrNull()
                 }
@@ -300,7 +301,8 @@ class DiscoveryManager(
             source = DiscoverySource.MANUAL_IP,
             isOnline = true,
             acceptingTransfers = pong.acceptingTransfers,
-            clipboardEnabled = pong.clipboardEnabled
+            clipboardEnabled = pong.clipboardEnabled,
+            viaRelay = pong.viaRelay
         )
         rebuildMergedPeers()
         pong
