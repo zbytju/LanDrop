@@ -1,0 +1,27 @@
+# OS & IDE
+.DS_Store
+.idea/
+*.iml
+.vscode/
+
+# Android Gradle & signing
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+android/keystore.properties
+*.keystore
+*.jks
+*.apk
+*.aab
+
+# macOS SwiftPM & build artifacts
+macos/.build/
+macos/dist/
+macos/.swiftpm/
+*.zip
+*.dmg
+
+# Website deployment assets (kept local)
+website/

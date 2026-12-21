@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LanDrop</string>
+    <string name="share_sheet_label">LanDrop 局域网快传</string>
+    <string name="tile_label">LanDrop 接收</string>
+</resources>
