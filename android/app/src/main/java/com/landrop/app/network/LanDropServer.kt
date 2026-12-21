@@ -577,7 +577,9 @@ class LanDropServer(
                             put("savedName", savedName)
                             put("error", JSONObject.NULL)
                         })
-                        onTransferUpdated(record)
+                        if (completedItems < items.size) {
+                            onTransferUpdated(record)
+                        }
                     }
                 }
             }

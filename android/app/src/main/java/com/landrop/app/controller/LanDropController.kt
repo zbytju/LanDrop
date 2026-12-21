@@ -65,6 +65,10 @@ class LanDropController private constructor(private val appContext: Context) {
 
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val activeSendCount = ConcurrentHashMap<String, Boolean>()
+    private val progressNotifLock = Any()
+    private val lastProgressNotifAt = HashMap<String, Long>()
+    private val lastProgressNotifKey = HashMap<String, String>()
+    private val lastPersistedStatus = ConcurrentHashMap<String, TransferStatus>()
 
     val discovery: DiscoveryManager = DiscoveryManager(
         context = appContext,
@@ -105,11 +109,31 @@ class LanDropController private constructor(private val appContext: Context) {
             )
         },
         onTransferUpdated = { rec ->
-            store.upsertTransfer(rec)
-            updateTransferProgressNotification(rec)
+            val isActive = rec.status == TransferStatus.PREPARING ||
+                rec.status == TransferStatus.WAITING_APPROVAL ||
+                rec.status == TransferStatus.IN_PROGRESS
+            val prevStatus = lastPersistedStatus[rec.id]
+            val shouldPersist = !isActive || prevStatus != rec.status
+            if (shouldPersist) {
+                lastPersistedStatus[rec.id] = rec.status
+            }
+            store.upsertTransfer(rec, persist = shouldPersist)
+            if (isActive) {
+                updateTransferProgressNotification(rec)
+            } else {
+                cancelTransferProgressNotification(rec.id)
+                if (rec.status == TransferStatus.PAUSED) {
+                    postInfoNotification(
+                        title = "接收已暂停 <- ${rec.peerName}",
+                        body = rec.errorMessage ?: "${rec.summaryTitle}（已保留断点可续传）",
+                        silent = store.settings.value.silentNotifications
+                    )
+                }
+            }
         },
         onTransferFinished = { rec ->
-            store.upsertTransfer(rec)
+            lastPersistedStatus.remove(rec.id)
+            store.upsertTransfer(rec, persist = true)
             cancelTransferProgressNotification(rec.id)
             if (rec.status == TransferStatus.COMPLETED) {
                 val subDir = OpenDownloadsActivity.extractSubDir(rec.items.firstOrNull()?.savedDisplayPath)
@@ -401,7 +425,7 @@ class LanDropController private constructor(private val appContext: Context) {
                             speedBytesPerSec = speed,
                             status = TransferStatus.IN_PROGRESS
                         )
-                        store.upsertTransfer(record)
+                        store.upsertTransfer(record, persist = false)
                         updateTransferProgressNotification(record)
                     }
                 )
@@ -609,22 +633,39 @@ class LanDropController private constructor(private val appContext: Context) {
     }
 
     private fun updateTransferProgressNotification(record: TransferRecord) {
-        val pct = (record.progress * 100).toInt()
-        val verb = if (record.direction == TransferDirection.SEND) "正在发送至" else "正在接收自"
-        val notif = NotificationCompat.Builder(appContext, CHANNEL_SERVICE)
-            .setSmallIcon(R.drawable.ic_tile_landrop)
-            .setContentTitle("$verb ${record.peerName}")
-            .setContentText("${record.summaryTitle} · $pct%")
-            .setProgress(100, pct, record.totalBytes <= 0L)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(openAppPendingIntent())
-            .build()
-        runCatching { notifManager.notify(record.id.hashCode(), notif) }
+        val pct = (record.progress * 100).toInt().coerceIn(0, 100)
+        val now = System.currentTimeMillis()
+        val stateKey = "${record.status.name}:$pct"
+        synchronized(progressNotifLock) {
+            val prevAt = lastProgressNotifAt[record.id] ?: 0L
+            val prevKey = lastProgressNotifKey[record.id]
+            val statusChanged = prevKey == null || !prevKey.startsWith("${record.status.name}:")
+            if (!statusChanged && (prevKey == stateKey || now - prevAt < PROGRESS_NOTIF_INTERVAL_MS)) {
+                return
+            }
+            lastProgressNotifAt[record.id] = now
+            lastProgressNotifKey[record.id] = stateKey
+            val verb = if (record.direction == TransferDirection.SEND) "正在发送至" else "正在接收自"
+            val notif = NotificationCompat.Builder(appContext, CHANNEL_SERVICE)
+                .setSmallIcon(R.drawable.ic_tile_landrop)
+                .setContentTitle("$verb ${record.peerName}")
+                .setContentText("${record.summaryTitle} · $pct%")
+                .setProgress(100, pct, record.totalBytes <= 0L)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(openAppPendingIntent())
+                .build()
+            runCatching { notifManager.notify(record.id.hashCode(), notif) }
+        }
     }
 
     private fun cancelTransferProgressNotification(transferId: String) {
-        runCatching { notifManager.cancel(transferId.hashCode()) }
+        synchronized(progressNotifLock) {
+            lastProgressNotifAt.remove(transferId)
+            lastProgressNotifKey.remove(transferId)
+            lastPersistedStatus.remove(transferId)
+            runCatching { notifManager.cancel(transferId.hashCode()) }
+        }
     }
 
     fun postInfoNotification(
@@ -650,6 +691,7 @@ class LanDropController private constructor(private val appContext: Context) {
         const val CHANNEL_SILENT = "landrop_silent"
         const val CHANNEL_ALERT = "landrop_alert"
         const val FOREGROUND_NOTIF_ID = 1001
+        private const val PROGRESS_NOTIF_INTERVAL_MS = 800L
 
         @Volatile
         private var instance: LanDropController? = null

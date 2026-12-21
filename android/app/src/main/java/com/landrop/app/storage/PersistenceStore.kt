@@ -149,7 +149,7 @@ class PersistenceStore(context: Context) {
     }
 
     @Synchronized
-    fun upsertTransfer(record: TransferRecord) {
+    fun upsertTransfer(record: TransferRecord, persist: Boolean = true) {
         val list = _transferHistory.value.toMutableList()
         val idx = list.indexOfFirst { it.id == record.id }
         if (idx >= 0) {
@@ -161,7 +161,9 @@ class PersistenceStore(context: Context) {
             }
         }
         _transferHistory.value = list
-        saveHistory(list)
+        if (persist) {
+            saveHistory(list)
+        }
     }
 
     @Synchronized

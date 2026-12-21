@@ -1012,7 +1012,7 @@ private fun SettingsScreen(controller: LanDropController) {
                     val versionLabel = remember {
                         runCatching {
                             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-                        }.getOrNull() ?: "1.0.4"
+                        }.getOrNull() ?: "1.0.5"
                     }
                     Text(
                         text = "默认保存位置：系统 Downloads 根目录（同名文件自动加序号，绝不覆盖）\n当前版本：v$versionLabel",
